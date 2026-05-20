@@ -1,0 +1,1122 @@
+---
+title: "Gestión de Proyectos I+D"
+format:
+  dashboard:
+    logo: images/logo.png
+    theme: [flatly, theme/uct.scss]
+    orientation: columns
+    include-in-header:
+      text: |
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css">
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"></script>
+server: shiny
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| context: setup
+
+library(DBI)
+library(RPostgres)
+library(dplyr)
+library(stringr)
+library(highcharter)
+library(reactable)
+library(shiny)
+library(bslib)
+library(openxlsx)
+
+uct_azul   <- "#005596"
+uct_oscuro <- "#003F6E"
+uct_amaril <- "#F5A800"
+
+get_con <- function() {
+  dbConnect(Postgres(),
+    host     = Sys.getenv("SUPABASE_HOST"),
+    port     = as.integer(Sys.getenv("SUPABASE_PORT")),
+    dbname   = Sys.getenv("SUPABASE_DB"),
+    user     = Sys.getenv("SUPABASE_USER"),
+    password = Sys.getenv("SUPABASE_PASSWORD"),
+    sslmode  = "require")
+}
+
+fmt_clp <- function(x) {
+  if (length(x)==0||is.null(x)||is.na(x)||x==0) return("—")
+  paste0("$", format(round(x), big.mark=".", scientific=FALSE))
+}
+
+safe <- function(x, default="—") {
+  if (length(x)==0||is.null(x)) return(default)
+  x <- as.character(x[[1]])
+  if (is.na(x)||trimws(x)==""||trimws(x)=="NA") return(default)
+  trimws(x)
+}
+
+safe_title <- function(x) { v <- safe(x); if(v=="—") "—" else str_to_title(v) }
+
+badge_color <- function(e) {
+  e <- toupper(safe(e,""))
+  if (e %in% c("ACTIVO","VIGENTE","EN EJECUCIÓN","ADJUDICADO")) "#15803D"
+  else if (e=="CERRADO") "#64748B"
+  else "#B45309"
+}
+
+normalizar_facultad <- function(x) {
+  if (is.na(x)||trimws(x)=="") return("Sin información")
+  x <- iconv(trimws(x), from="UTF-8", to="ASCII//TRANSLIT")
+  x <- toupper(x); x <- gsub("^FACULTAD DE\\s+","",x)
+  x <- gsub("[^A-Z0-9 ,./]","",x); x <- trimws(x)
+  x <- gsub("CIENCIAS JURIDICAS,\\s*ECONOMICAS\\s*Y\\s*ADMINISTRATIVAS.*",
+             "CIENCIAS JURIDICAS, ECONOMICAS Y ADMINISTRATIVAS",x)
+  x <- gsub("CIENCIAS JURIDICAS,\\s*ADMINISTRATIVAS\\s*Y\\s*ECONOMICAS.*",
+             "CIENCIAS JURIDICAS, ECONOMICAS Y ADMINISTRATIVAS",x)
+  x <- gsub("VICERRECTORIA DE VINCULACION.*",
+             "VICERRECTORIA DE VINCULACION Y COMPROMISO PUBLICO",x)
+  x <- gsub("VICERRECTORIA DE INVESTIGACION.*",
+             "VICERRECTORIA DE INVESTIGACION Y POSGRADO",x)
+  str_to_title(x)
+}
+
+con <- get_con()
+df  <- dbReadTable(con, "lista")
+dbDisconnect(con)
+
+df <- df |> mutate(
+  ano     = as.integer(ano),
+  monto   = suppressWarnings(as.numeric(monto_total_del_proyecto)),
+  fin_e   = suppressWarnings(as.numeric(financiamiento_fuente)),
+  ap_uct  = suppressWarnings(as.numeric(aporte_uct_pecunario)),
+  inicio  = as.Date(substr(inicio,  1,10)),
+  termino = as.Date(substr(termino, 1,10)),
+  # Normalizar facultad usando iconv para consistencia
+  facultad_norm = vapply(facultad, function(x) {
+    if (is.na(x)||trimws(x)=="") return("Sin información")
+    x2 <- iconv(trimws(x), from="UTF-8", to="ASCII//TRANSLIT")
+    x2 <- toupper(x2)
+    x2 <- gsub("^FACULTAD DE\\s+","",x2)
+    x2 <- gsub("[^A-Z0-9 ,./]","",x2)
+    x2 <- trimws(x2)
+    x2 <- gsub("CIENCIAS JURIDICAS,\\s*ECONOMICAS\\s*Y\\s*ADMINISTRATIVAS.*",
+               "CIENCIAS JURIDICAS, ECONOMICAS Y ADMINISTRATIVAS",x2)
+    x2 <- gsub("CIENCIAS JURIDICAS,\\s*ADMINISTRATIVAS\\s*Y\\s*ECONOMICAS.*",
+               "CIENCIAS JURIDICAS, ECONOMICAS Y ADMINISTRATIVAS",x2)
+    x2 <- gsub("VICERRECTORIA DE VINCULACION.*",
+               "VICERRECTORIA DE VINCULACION Y COMPROMISO PUBLICO",x2)
+    x2 <- gsub("VICERRECTORIA DE INVESTIGACION.*",
+               "VICERRECTORIA DE INVESTIGACION Y POSGRADO",x2)
+    str_to_title(x2)
+  }, character(1)),
+  genero_label    = case_when(
+    !is.na(genero)&genero=="M"~"Masculino",
+    !is.na(genero)&genero=="F"~"Femenino",
+    TRUE~"No informado"),
+  estado_limpio   = ifelse(is.na(estado_4)|trimws(estado_4)=="",
+                           "Sin estado", trimws(estado_4)),
+  director_limpio = ifelse(
+    is.na(director_del_proyecto)|trimws(director_del_proyecto)=="",
+    "Sin nombre", str_to_title(trimws(director_del_proyecto)))
+)
+
+# Alias para compatibilidad
+df$facultad_corta <- df$facultad_norm
+
+# ── Función Excel formateado ─────────────────────────────────
+exportar_excel <- function(d, nombre_archivo) {
+  wb <- createWorkbook()
+  addWorksheet(wb, "Proyectos", gridLines=FALSE)
+
+  # Encabezados en español
+  encabezados <- c(
+    "Código Proyecto","Año","Nombre del Proyecto",
+    "Director/a","Género","Correo","Facultad","Departamento",
+    "Fondo","Fuente Financiamiento","Categoría","Subcategoría",
+    "Estado","Inicio","Término","Duración (meses)",
+    "Monto Total ($)","Financiamiento Externo ($)",
+    "Aporte UCT ($)","Aporte Asociados ($)")
+
+  cols_src <- c("codigo_del_proyecto","ano","nombre_del_proyecto",
+                "director_del_proyecto","genero","correo","facultad_norm","departamento",
+                "fondo","fuente_de_financiamiento","categoria_de_proyecto","subcategoria",
+                "estado_4","inicio","termino","duracion_meses","monto_total_del_proyecto",
+                "financiamiento_fuente","aporte_uct_pecunario","aporte_asociados_pecunario")
+
+  datos <- d |> select(any_of(cols_src))
+  names(datos) <- encabezados[seq_len(ncol(datos))]
+
+  # Estilos
+  st_header <- createStyle(
+    fontName="Calibri", fontSize=11, fontColour="white",
+    fgFill=uct_azul, halign="CENTER", valign="CENTER",
+    textDecoration="bold", border="Bottom", borderColour=uct_amaril, borderStyle="medium")
+
+  st_mono <- createStyle(fontName="Calibri", fontSize=10, numFmt="#,##0")
+  st_text <- createStyle(fontName="Calibri", fontSize=10)
+  st_alt  <- createStyle(fgFill="#EFF6FF")
+
+  writeData(wb, "Proyectos", datos, startRow=1, startCol=1, headerStyle=st_header)
+
+  n_rows <- nrow(datos)
+  if (n_rows > 0) {
+    # Filas alternas
+    filas_alt <- seq(3, n_rows+1, by=2)
+    addStyle(wb,"Proyectos",st_alt,rows=filas_alt,cols=1:ncol(datos),gridExpand=TRUE)
+    # Columnas de monto con formato numérico
+    col_montos <- which(grepl("\\(\\$\\)", encabezados))
+    if (length(col_montos)>0)
+      addStyle(wb,"Proyectos",st_mono,rows=2:(n_rows+1),cols=col_montos,gridExpand=TRUE)
+    # Texto general
+    addStyle(wb,"Proyectos",st_text,rows=2:(n_rows+1),
+             cols=setdiff(1:ncol(datos),col_montos),gridExpand=TRUE)
+  }
+
+  # Ancho de columnas
+  setColWidths(wb,"Proyectos",cols=1:ncol(datos),
+               widths=c(18,6,45,25,8,28,30,25,12,20,20,18,12,11,11,8,16,16,14,14)[1:ncol(datos)])
+  # Congelar fila de encabezado
+  freezePane(wb,"Proyectos",firstRow=TRUE)
+
+  saveWorkbook(wb, nombre_archivo, overwrite=TRUE)
+}
+```
+
+# Resumen
+
+## Sidebar {.sidebar width="180px"}
+
+```{r}
+div(style="padding:4px 0 8px;",
+  div(style="font-size:.68rem;font-weight:700;color:#64748B;letter-spacing:.5px;
+             text-transform:uppercase;margin-bottom:4px;","Año"),
+  selectInput("anio", NULL,
+    choices  = c("Todos"="ALL",
+                 as.character(sort(unique(na.omit(df$ano)), decreasing=TRUE))),
+    selected = "ALL", width="100%")
+)
+```
+
+## Column {width="100%"}
+
+### Row {height="16%"}
+
+```{r}
+uiOutput("vbox_total")
+```
+
+```{r}
+uiOutput("vbox_activos")
+```
+
+```{r}
+uiOutput("vbox_monto")
+```
+
+```{r}
+uiOutput("vbox_inv")
+```
+
+### Row {height="42%"}
+
+```{r}
+#| title: "Proyectos y Monto por Año"
+highchartOutput("hc_anio")
+```
+
+```{r}
+#| title: "Distribución por categoría"
+highchartOutput("hc_categ2")
+```
+
+### Row {height="42%"}
+
+```{r}
+#| title: "Proyectos por Facultad"
+highchartOutput("hc_facultad")
+```
+
+```{r}
+#| title: "Género del Director/a"
+highchartOutput("hc_genero")
+```
+
+```{r}
+#| title: "Tipo de proyecto × Facultad"
+uiOutput("hm_categ_fac")
+```
+
+# Explorador
+
+## Sidebar {.sidebar}
+
+**Filtros**
+
+```{r}
+selectInput("e_anio","Año",
+  choices=c("Todos"="ALL",
+            as.character(sort(unique(na.omit(df$ano)),decreasing=TRUE))),
+  selected="ALL",width="100%")
+selectInput("e_estado","Estado",
+  choices=c("Todos"="ALL",sort(unique(df$estado_limpio))),
+  selected="ALL",width="100%")
+selectInput("e_facultad","Facultad",
+  choices=c("Todas"="ALL",sort(unique(df$facultad_corta))),
+  selected="ALL",width="100%")
+selectInput("e_categ","Tipo de proyecto",
+  choices=c("Todos"="ALL",sort(unique(na.omit(df$categoria_de_proyecto)))),
+  selected="ALL",width="100%")
+```
+
+---
+
+```{r}
+textOutput("n_exp")
+downloadButton("dl_excel","Excel (filtro)",
+  class="btn btn-success btn-sm w-100",style="margin-bottom:6px;margin-top:8px;")
+downloadButton("dl_csv","CSV (filtro)",
+  class="btn btn-outline-secondary btn-sm w-100",style="margin-bottom:6px;")
+downloadButton("dl_todo","Excel completo",
+  class="btn btn-outline-primary btn-sm w-100")
+```
+
+## Column
+
+```{r}
+#| title: "Listado de Proyectos"
+reactableOutput("tabla_exp")
+```
+
+# Ficha Investigador
+
+## Sidebar {.sidebar}
+
+**Investigador/a**
+
+```{r}
+selectizeInput("inv_nombre","Nombre",
+  choices=c("Seleccione..."="",
+            sort(unique(df$director_limpio[df$director_limpio!="Sin nombre"]))),
+  selected="",
+  options=list(placeholder="Escribe para buscar...",maxOptions=500),
+  width="100%")
+selectInput("inv_tipo","Categoría",
+  choices=c("Todas"="ALL"),selected="ALL",width="100%")
+selectInput("inv_estado","Estado",
+  choices=c("Todos"="ALL"),selected="ALL",width="100%")
+```
+
+---
+
+```{r}
+uiOutput("resumen_inv")
+```
+
+---
+
+```{r}
+downloadButton("dl_pdf_ficha","Descargar Ficha (HTML/PDF)",
+  class="btn btn-outline-secondary btn-sm w-100",
+  style="margin-top:4px;")
+```
+
+## Column
+
+```{r}
+#| title: "Proyectos"
+div(
+  style="overflow-y:auto;max-height:85vh;padding-right:4px;",
+  uiOutput("fichas_proy")
+)
+```
+
+# Red de Colaboración
+
+## Sidebar {.sidebar}
+
+**Filtros de red**
+
+```{r}
+selectInput("red_fondo","Fondo",
+  choices=c("Todos"="ALL",sort(unique(na.omit(df$fondo)))),
+  selected="ALL",width="100%")
+selectInput("red_anio","Año",
+  choices=c("Todos"="ALL",
+            as.character(sort(unique(na.omit(df$ano)),decreasing=TRUE))),
+  selected="ALL",width="100%")
+```
+
+---
+
+```{r}
+div(style="font-size:.78rem;color:#64748B;line-height:1.5;margin-top:8px;",
+  "Cada nodo representa una facultad. Las conexiones muestran colaboraciones entre unidades en proyectos compartidos.",
+  tags$br(), tags$br(),
+  tags$em("Nota: datos de colaboración simulados para demostración de la visualización.")
+)
+```
+
+## Column
+
+```{r}
+#| title: "Red de colaboración entre facultades"
+tags$div(
+  style = "position:relative; width:100%; height:620px;",
+  tags$div(
+    id    = "red_tooltip",
+    style = paste0("position:absolute;pointer-events:none;opacity:0;",
+                   "background:#003F6E;color:white;padding:8px 12px;",
+                   "border-radius:8px;font-size:12px;line-height:1.4;",
+                   "box-shadow:0 4px 12px rgba(0,0,0,.2);z-index:999;",
+                   "transition:opacity .15s;max-width:200px;")
+  ),
+  tags$svg(
+    id     = "red_svg",
+    width  = "100%",
+    height = "620px",
+    style  = "background:white; border-radius:10px;"
+  )
+)
+tags$script(HTML('
+(function() {
+  var nodes = [
+    {id:"RN",  label:"Recursos Naturales",          n:95, group:"A"},
+    {id:"ING", label:"Ingenieria",                   n:62, group:"A"},
+    {id:"CSH", label:"Cs. Sociales y Humanidades",  n:38, group:"B"},
+    {id:"ARQ", label:"Arquitectura, Artes y Diseño", n:32, group:"B"},
+    {id:"EDU", label:"Educacion",                    n:20, group:"C"},
+    {id:"CJA", label:"Cs. Juridicas y Admin.",       n:12, group:"C"},
+    {id:"SAL", label:"Cs. Salud",                    n:8,  group:"C"},
+    {id:"VIP", label:"Vicerrectoria Investigacion",  n:15, group:"D"},
+    {id:"VVC", label:"Vicerrectoria Vinculacion",    n:18, group:"D"}
+  ];
+
+  var links = [
+    {source:"RN",  target:"ING", v:24},
+    {source:"RN",  target:"CSH", v:15},
+    {source:"RN",  target:"ARQ", v:8},
+    {source:"RN",  target:"VIP", v:12},
+    {source:"RN",  target:"VVC", v:18},
+    {source:"ING", target:"CSH", v:6},
+    {source:"ING", target:"VIP", v:9},
+    {source:"CSH", target:"ARQ", v:7},
+    {source:"CSH", target:"EDU", v:5},
+    {source:"CSH", target:"VVC", v:8},
+    {source:"ARQ", target:"EDU", v:4},
+    {source:"EDU", target:"CJA", v:3},
+    {source:"CJA", target:"VVC", v:4},
+    {source:"SAL", target:"RN",  v:3},
+    {source:"VIP", target:"VVC", v:6}
+  ];
+
+  var colors = {A:"#005596", B:"#2E6DA4", C:"#7BA7D0", D:"#F5A800"};
+  var rScale = function(n) { return 14 + (n/95)*32; };
+
+  function init() {
+    var svg = document.getElementById("red_svg");
+    if (!svg || typeof d3 === "undefined") { setTimeout(init, 300); return; }
+
+    var W = svg.clientWidth  || 900;
+    var H = svg.clientHeight || 620;
+
+    var d3svg = d3.select("#red_svg");
+    d3svg.selectAll("*").remove();
+
+    // Defs: flecha y gradiente de arista
+    var defs = d3svg.append("defs");
+    defs.append("marker")
+      .attr("id","arrow")
+      .attr("viewBox","0 -4 8 8")
+      .attr("refX",8).attr("refY",0)
+      .attr("markerWidth",6).attr("markerHeight",6)
+      .attr("orient","auto")
+      .append("path").attr("d","M0,-4L8,0L0,4").attr("fill","#CBD5E1");
+
+    var g = d3svg.append("g");
+
+    // Zoom
+    d3svg.call(d3.zoom()
+      .scaleExtent([0.3, 3])
+      .on("zoom", function(event) { g.attr("transform", event.transform); })
+    );
+
+    var sim = d3.forceSimulation(nodes)
+      .force("link", d3.forceLink(links).id(function(d){return d.id;})
+             .distance(function(d){ return 120 + (1 - d.v/24)*80; })
+             .strength(0.7))
+      .force("charge", d3.forceManyBody().strength(-600))
+      .force("center", d3.forceCenter(W/2, H/2))
+      .force("collision", d3.forceCollide().radius(function(d){ return rScale(d.n)+20; }));
+
+    // Aristas
+    var link = g.append("g").selectAll("line")
+      .data(links).join("line")
+      .attr("stroke", "#CBD5E1")
+      .attr("stroke-opacity", 0.7)
+      .attr("stroke-width", function(d){ return 1 + (d.v/24)*7; })
+      .attr("stroke-linecap","round");
+
+    // Nodos — grupo
+    var node = g.append("g").selectAll("g")
+      .data(nodes).join("g")
+      .style("cursor","pointer")
+      .call(d3.drag()
+        .on("start", function(event,d){
+          if(!event.active) sim.alphaTarget(0.3).restart();
+          d.fx=d.x; d.fy=d.y;})
+        .on("drag",  function(event,d){ d.fx=event.x; d.fy=event.y; })
+        .on("end",   function(event,d){
+          if(!event.active) sim.alphaTarget(0);
+          d.fx=null; d.fy=null; }));
+
+    // Círculo exterior (halo)
+    node.append("circle")
+      .attr("r", function(d){ return rScale(d.n)+5; })
+      .attr("fill", function(d){ return colors[d.group]; })
+      .attr("opacity", 0.15);
+
+    // Círculo principal
+    node.append("circle")
+      .attr("r", function(d){ return rScale(d.n); })
+      .attr("fill", function(d){ return colors[d.group]; })
+      .attr("stroke","white")
+      .attr("stroke-width", 2.5);
+
+    // Etiqueta N° proyectos (dentro del nodo)
+    node.append("text")
+      .attr("dy", "-0.2em")
+      .attr("text-anchor","middle")
+      .attr("fill","white")
+      .attr("font-weight","800")
+      .attr("font-size", function(d){ return Math.min(rScale(d.n)*0.55, 18)+"px"; })
+      .text(function(d){ return d.n; });
+
+    // Etiqueta nombre (debajo del nodo)
+    node.append("text")
+      .attr("dy", function(d){ return rScale(d.n)+16+"px"; })
+      .attr("text-anchor","middle")
+      .attr("fill","#1E293B")
+      .attr("font-size","10px")
+      .attr("font-weight","600")
+      .each(function(d) {
+        var el = d3.select(this);
+        var words = d.label.split(" ");
+        var line = [], lineNum = 0, lineH = 12;
+        var tspan = el.append("tspan")
+          .attr("x",0).attr("dy","0");
+        words.forEach(function(w) {
+          line.push(w);
+          if (line.length > 2) {
+            tspan.text(line.slice(0,-1).join(" "));
+            line = [w];
+            tspan = el.append("tspan")
+              .attr("x",0).attr("dy", lineH+"px")
+              .text(w);
+            lineNum++;
+          } else { tspan.text(line.join(" ")); }
+        });
+      });
+
+    // Tooltip
+    var tip = d3.select("#red_tooltip");
+    node.on("mouseover", function(event, d) {
+        var conns = links.filter(function(l){
+          return l.source.id===d.id || l.target.id===d.id;});
+        var total = conns.reduce(function(a,c){return a+c.v;},0);
+        tip.html("<strong>"+d.label+"</strong><br>"+
+                 "Proyectos propios: <strong>"+d.n+"</strong><br>"+
+                 "Vínculos: <strong>"+conns.length+"</strong><br>"+
+                 "Colaboraciones: <strong>"+total+"</strong>")
+           .style("opacity","1")
+           .style("left",(event.offsetX+14)+"px")
+           .style("top",(event.offsetY-10)+"px");
+        d3.select(this).select("circle:nth-child(2)")
+          .attr("stroke", "#F5A800").attr("stroke-width",3);
+      })
+      .on("mousemove", function(event) {
+        tip.style("left",(event.offsetX+14)+"px")
+           .style("top",(event.offsetY-10)+"px");
+      })
+      .on("mouseout", function() {
+        tip.style("opacity","0");
+        d3.select(this).select("circle:nth-child(2)")
+          .attr("stroke","white").attr("stroke-width",2.5);
+      });
+
+    // Highlight aristas en hover
+    node.on("mouseover.links", function(event,d){
+      link.attr("stroke", function(l){
+        return (l.source.id===d.id||l.target.id===d.id) ? "#F5A800" : "#E2E8F0";})
+          .attr("stroke-opacity", function(l){
+            return (l.source.id===d.id||l.target.id===d.id) ? 1 : 0.3;});
+    }).on("mouseout.links", function(){
+      link.attr("stroke","#CBD5E1").attr("stroke-opacity",0.7);
+    });
+
+    // Leyenda
+    var leyenda = [
+      {g:"A", label:"Mayor actividad (>50 proy.)"},
+      {g:"B", label:"Actividad media (30–50 proy.)"},
+      {g:"C", label:"Actividad menor (<30 proy.)"},
+      {g:"D", label:"Vicerrectorías"}
+    ];
+    var leg = d3svg.append("g").attr("transform","translate(16,16)");
+    leyenda.forEach(function(it, i){
+      var row = leg.append("g").attr("transform","translate(0,"+(i*22)+")");
+      row.append("circle").attr("r",7).attr("cx",7).attr("cy",7)
+         .attr("fill",colors[it.g]).attr("opacity",0.9);
+      row.append("text").attr("x",20).attr("y",12)
+         .attr("font-size","11px").attr("fill","#475569")
+         .text(it.label);
+    });
+
+    sim.on("tick", function(){
+      link
+        .attr("x1",function(d){return d.source.x;})
+        .attr("y1",function(d){return d.source.y;})
+        .attr("x2",function(d){return d.target.x;})
+        .attr("y2",function(d){return d.target.y;});
+      node.attr("transform",function(d){
+        return "translate("+Math.max(50,Math.min(W-50,d.x))+","+
+                            Math.max(50,Math.min(H-50,d.y))+")";});
+    });
+  }
+
+  if (document.readyState==="complete") { setTimeout(init, 500); }
+  else { window.addEventListener("load", function(){ setTimeout(init,500); }); }
+})();
+'))
+```
+
+```{r}
+#| context: server
+
+# ── REACTIVOS ──────────────────────────────────────────────
+datos_r <- reactive({
+  d <- df
+  if (!is.null(input$anio) && input$anio!="ALL")
+    d <- d[!is.na(d$ano) & d$ano==as.integer(input$anio),]
+  d
+})
+
+datos_exp <- reactive({
+  d <- df
+  if (!is.null(input$e_anio)     && input$e_anio     !="ALL")
+    d <- d[!is.na(d$ano) & as.character(d$ano)==input$e_anio,]
+  if (!is.null(input$e_estado)   && input$e_estado   !="ALL")
+    d <- d[d$estado_limpio==input$e_estado,]
+  if (!is.null(input$e_facultad) && input$e_facultad !="ALL")
+    d <- d[d$facultad_corta==input$e_facultad,]
+  if (!is.null(input$e_categ)    && input$e_categ    !="ALL")
+    d <- d[!is.na(d$categoria_de_proyecto) & d$categoria_de_proyecto==input$e_categ,]
+  d
+})
+
+proy_inv <- reactive({
+  req(input$inv_nombre, input$inv_nombre!="")
+  d <- df[df$director_limpio==input$inv_nombre,]
+  if (!is.null(input$inv_tipo)   && input$inv_tipo  !="ALL")
+    d <- d[!is.na(d$categoria_de_proyecto) & d$categoria_de_proyecto==input$inv_tipo,]
+  if (!is.null(input$inv_estado) && input$inv_estado!="ALL")
+    d <- d[d$estado_limpio==input$inv_estado,]
+  d
+})
+
+# ── VALUE BOXES ────────────────────────────────────────────
+make_vbox <- function(title, value, icon_name, bg) {
+  div(style=paste0("background:",bg,";color:white;border-radius:10px;",
+                   "padding:1rem 1.2rem;height:100%;",
+                   "display:flex;align-items:center;gap:.9rem;"),
+    div(style="font-size:2rem;opacity:.85;",
+        tags$i(class=paste0("bi bi-",icon_name))),
+    div(
+      div(style="font-size:.78rem;font-weight:600;opacity:.85;margin-bottom:3px;",title),
+      div(style="font-size:1.9rem;font-weight:800;line-height:1;",value)
+    )
+  )
+}
+
+output$vbox_total <- renderUI(
+  make_vbox("Total Proyectos",format(nrow(datos_r()),big.mark="."),"folder2-open",uct_azul))
+output$vbox_activos <- renderUI(
+  make_vbox("Proyectos Activos",
+            format(sum(toupper(datos_r()$estado_limpio) %in%
+                       c("ACTIVO","VIGENTE","EN EJECUCIÓN","ADJUDICADO")),big.mark="."),
+            "check-circle",uct_azul))
+output$vbox_monto <- renderUI({
+  t <- sum(datos_r()$monto,na.rm=TRUE)
+  make_vbox("Monto Total",paste0("$",format(round(t/1e9,1),big.mark="."),"B"),
+            "cash-coin",uct_amaril)})
+output$vbox_inv <- renderUI(
+  make_vbox("Directores únicos",
+            format(length(unique(
+              datos_r()$director_limpio[datos_r()$director_limpio!="Sin nombre"]
+            )),big.mark="."),"person-badge",uct_azul))
+
+# ── GRÁFICOS ───────────────────────────────────────────────
+output$hc_anio <- renderHighchart({
+  d <- datos_r() |> filter(!is.na(ano)) |>
+    group_by(ano) |>
+    summarise(n=n(),monto=sum(monto,na.rm=TRUE)/1e6,.groups="drop") |> arrange(ano)
+  highchart() |>
+    hc_chart(style=list(fontFamily="Inter")) |>
+    hc_xAxis(categories=as.character(d$ano)) |>
+    hc_yAxis_multiples(
+      list(title=list(text="N° Proyectos"),min=0),
+      list(title=list(text="Monto (MM$)"),opposite=TRUE,min=0)) |>
+    hc_add_series(name="Proyectos",type="column",data=d$n,color=uct_azul,yAxis=0,
+      dataLabels=list(enabled=TRUE,style=list(fontSize="8px",fontWeight="700"))) |>
+    hc_add_series(name="Monto (MM$)",type="spline",data=round(d$monto,1),
+      color=uct_amaril,yAxis=1,lineWidth=2.5,marker=list(radius=3)) |>
+    hc_plotOptions(column=list(borderRadius=4,borderWidth=0)) |>
+    hc_tooltip(shared=TRUE,backgroundColor=uct_oscuro,style=list(color="white")) |>
+    hc_legend(enabled=TRUE,align="center",verticalAlign="bottom") |>
+    hc_credits(enabled=FALSE) |> hc_exporting(enabled=TRUE)
+})
+
+output$hc_fondo <- renderHighchart({
+  d <- datos_r() |> filter(!is.na(fondo)) |> count(fondo) |> arrange(n) |> tail(12)
+  highchart() |>
+    hc_chart(type="bar",style=list(fontFamily="Inter")) |>
+    hc_xAxis(categories=d$fondo,labels=list(style=list(fontSize="10px"))) |>
+    hc_yAxis(title=list(text="N° Proyectos")) |>
+    hc_add_series(name="Proyectos",data=d$n,colorByPoint=TRUE,
+      colors=c(uct_azul,uct_amaril,"#2E6DA4","#7BA7D0","#C8871A","#1A4A7A","#E8B84B","#8CB4CC"),
+      dataLabels=list(enabled=TRUE,style=list(fontSize="9px",fontWeight="700"))) |>
+    hc_plotOptions(bar=list(borderRadius=4,borderWidth=0)) |>
+    hc_tooltip(pointFormat="<b>{point.y}</b> proyectos",
+      backgroundColor=uct_oscuro,style=list(color="white")) |>
+    hc_legend(enabled=FALSE) |> hc_credits(enabled=FALSE) |> hc_exporting(enabled=TRUE)
+})
+
+# CORREGIDO: usar factor con levels para preservar nombres en el eje
+output$hc_facultad <- renderHighchart({
+  d <- datos_r() |>
+    filter(!is.na(facultad_norm), facultad_norm!="Sin información") |>
+    count(facultad_norm) |>
+    arrange(n)
+  # Pasar categorías explícitamente como character vector
+  cats <- as.character(d$facultad_norm)
+  vals <- as.integer(d$n)
+  highchart() |>
+    hc_chart(type="bar",style=list(fontFamily="Inter")) |>
+    hc_xAxis(categories=cats, labels=list(style=list(fontSize="9px"))) |>
+    hc_yAxis(title=list(text="N° Proyectos"),allowDecimals=FALSE) |>
+    hc_add_series(name="Proyectos",
+                  data=vals,
+                  color=uct_azul,
+                  dataLabels=list(enabled=TRUE,style=list(fontSize="9px",fontWeight="700"))) |>
+    hc_plotOptions(bar=list(borderRadius=4,borderWidth=0)) |>
+    hc_tooltip(pointFormat="<b>{point.y}</b> proyectos",
+      backgroundColor=uct_oscuro,style=list(color="white")) |>
+    hc_legend(enabled=FALSE) |> hc_credits(enabled=FALSE) |> hc_exporting(enabled=TRUE)
+})
+
+output$hc_genero <- renderHighchart({
+  d <- datos_r() |> count(genero_label)
+  hchart(d,"pie",hcaes(name=genero_label,y=n),name="Proyectos",
+    dataLabels=list(enabled=TRUE,
+      format="<b>{point.name}</b><br>{point.y} ({point.percentage:.1f}%)")) |>
+    hc_colors(c(uct_azul,uct_amaril,"#94A3B8")) |>
+    hc_plotOptions(pie=list(innerSize="42%",borderWidth=2,borderColor="#F4F8FC")) |>
+    hc_tooltip(pointFormat="<b>{point.name}</b>: {point.y} ({point.percentage:.1f}%)",
+      backgroundColor=uct_oscuro,style=list(color="white")) |>
+    hc_credits(enabled=FALSE) |> hc_exporting(enabled=TRUE)
+})
+
+# Distribución por categoría (tab fila superior derecha)
+hc_categ_base <- function(datos) {
+  d <- datos |>
+    filter(!is.na(categoria_de_proyecto)) |>
+    count(categoria_de_proyecto) |>
+    arrange(n)
+  highchart() |>
+    hc_chart(type="bar", style=list(fontFamily="Inter")) |>
+    hc_xAxis(categories=as.character(d$categoria_de_proyecto),
+             labels=list(style=list(fontSize="9px"))) |>
+    hc_yAxis(title=list(text="N° Proyectos"), allowDecimals=FALSE) |>
+    hc_add_series(name="Proyectos", data=as.integer(d$n),
+                  colorByPoint=TRUE,
+                  colors=c(uct_azul,uct_amaril,"#2E6DA4","#7BA7D0",
+                           "#C8871A","#1A4A7A","#E8B84B","#8CB4CC"),
+                  dataLabels=list(enabled=TRUE,
+                                  style=list(fontSize="9px",fontWeight="700"))) |>
+    hc_plotOptions(bar=list(borderRadius=4,borderWidth=0)) |>
+    hc_tooltip(pointFormat="<b>{point.y}</b> proyectos",
+               backgroundColor=uct_oscuro,style=list(color="white")) |>
+    hc_legend(enabled=FALSE) |> hc_credits(enabled=FALSE) |> hc_exporting(enabled=TRUE)
+}
+
+output$hc_categ  <- renderHighchart(hc_categ_base(datos_r()))
+output$hc_categ2 <- renderHighchart(hc_categ_base(datos_r()))
+
+# Mapa de calor categoría × facultad (tabla HTML)
+output$hm_categ_fac <- renderUI({
+  d <- datos_r() |>
+    filter(!is.na(categoria_de_proyecto), facultad_corta!="Sin información") |>
+    count(categoria_de_proyecto, facultad_corta)
+
+  if (nrow(d)==0) return(tags$p(class="text-muted text-center mt-4","Sin datos."))
+
+  cats  <- sort(unique(d$categoria_de_proyecto))
+  facs  <- sort(unique(d$facultad_corta))
+  max_n <- max(d$n, na.rm=TRUE)
+
+  color_celda <- function(n) {
+    if (is.na(n)||n==0) return(list(bg="#F8FAFC", fg="#CBD5E1", txt="—"))
+    pct <- n / max_n
+    if (pct >= 0.7) return(list(bg=uct_oscuro, fg="white", txt=as.character(n)))
+    if (pct >= 0.4) return(list(bg=uct_azul,   fg="white", txt=as.character(n)))
+    if (pct >= 0.2) return(list(bg="#2E6DA4",   fg="white", txt=as.character(n)))
+    if (pct >= 0.1) return(list(bg="#7BA7D0",   fg="white", txt=as.character(n)))
+    list(bg="#EFF6FF", fg=uct_azul, txt=as.character(n))
+  }
+
+  abrev <- function(f) {
+    f <- gsub("Vicerrectoria De ","VR ",f)
+    f <- gsub("Ciencias Juridicas, Economicas Y Administrativas","Cs.Jur.",f)
+    f <- gsub("Ciencias Sociales Y Humanidades","Cs.Soc.",f)
+    f <- gsub("Recursos Naturales","Rec.Nat.",f)
+    f <- gsub("Arquitectura, Artes Y Diseno","Arquit.",f)
+    substr(f,1,12)
+  }
+
+  th_s <- paste0("padding:4px 5px;font-size:8px;font-weight:700;color:white;",
+                 "background:",uct_azul,";text-align:center;vertical-align:bottom;",
+                 "border:1px solid ",uct_oscuro,";")
+  tr_s <- paste0("padding:4px 6px;font-size:8px;font-weight:600;color:#1E293B;",
+                 "text-align:right;white-space:nowrap;background:#F8FAFC;",
+                 "border:1px solid #E2E8F0;")
+
+  ths <- paste(sapply(facs, function(f)
+    paste0('<th style="',th_s,'">',abrev(f),'</th>')), collapse="")
+
+  fils <- paste(sapply(cats, function(cat) {
+    cds <- paste(sapply(facs, function(fac) {
+      nv  <- d$n[d$categoria_de_proyecto==cat & d$facultad_corta==fac]
+      nv  <- if(length(nv)==0) 0 else nv[1]
+      col <- color_celda(nv)
+      paste0('<td style="padding:3px 5px;text-align:center;font-size:9px;',
+             'font-weight:700;background:',col$bg,';color:',col$fg,';',
+             'border:1px solid #E2E8F0;">',col$txt,'</td>')
+    }), collapse="")
+    paste0('<tr><td style="',tr_s,'">',str_to_title(cat),'</td>',cds,'</tr>')
+  }), collapse="")
+
+  tagList(
+    div(style="overflow-x:auto;padding:8px;",
+      tags$table(style="border-collapse:collapse;width:100%;",
+        tags$thead(tags$tr(
+          tags$th(style=paste0(th_s,"text-align:left;"),"Categoría"),
+          HTML(ths))),
+        tags$tbody(HTML(fils)))),
+    div(style="padding:0 8px;display:flex;align-items:center;gap:6px;
+               margin-top:6px;font-size:8px;color:#64748B;",
+      "Intensidad:",
+      div(style="width:12px;height:12px;background:#EFF6FF;border-radius:2px;border:1px solid #CBD5E1;"),
+      "baja →",
+      div(style=paste0("width:12px;height:12px;background:#7BA7D0;border-radius:2px;")),
+      div(style=paste0("width:12px;height:12px;background:",uct_azul,";border-radius:2px;")),
+      div(style=paste0("width:12px;height:12px;background:",uct_oscuro,";border-radius:2px;")),
+      "alta")
+  )
+})
+
+output$top_inv <- renderReactable({
+  d <- datos_r() |>
+    filter(director_limpio!="Sin nombre") |>
+    group_by(Investigador=director_limpio) |>
+    summarise(N=n(),Monto=sum(monto,na.rm=TRUE),.groups="drop") |>
+    arrange(desc(Monto)) |> head(10)
+  reactable(d,compact=TRUE,striped=TRUE,
+    defaultColDef=colDef(
+      headerStyle=list(background="#EFF6FF",color=uct_azul,fontWeight="700",fontSize="0.74rem"),
+      style=list(fontSize="0.78rem")),
+    columns=list(
+      Investigador=colDef(minWidth=130),
+      N=colDef(name="Proy.",width=55,align="center",
+               style=list(fontWeight="800",color=uct_azul)),
+      Monto=colDef(name="Monto adj.",width=130,align="right",
+                   format=colFormat(currency="CLP",separators=TRUE,locales="es-CL"))))
+})
+
+# ── EXPLORADOR ─────────────────────────────────────────────
+output$n_exp <- renderText(
+  paste(format(nrow(datos_exp()),big.mark="."),"proyectos"))
+
+# Descargas con formato mejorado
+output$dl_excel <- downloadHandler(
+  filename=function() paste0("proyectos_filtro_",Sys.Date(),".xlsx"),
+  content =function(f) exportar_excel(datos_exp(), f))
+output$dl_csv <- downloadHandler(
+  filename=function() paste0("proyectos_filtro_",Sys.Date(),".csv"),
+  content =function(f) {
+    d <- datos_exp() |> select(any_of(c(
+      "codigo_del_proyecto","ano","nombre_del_proyecto","director_del_proyecto",
+      "genero","correo","facultad_norm","departamento","fondo",
+      "fuente_de_financiamiento","categoria_de_proyecto","subcategoria",
+      "estado_4","inicio","termino","duracion_meses","monto_total_del_proyecto",
+      "financiamiento_fuente","aporte_uct_pecunario","aporte_asociados_pecunario")))
+    write.csv(d, f, row.names=FALSE, fileEncoding="UTF-8")
+  })
+output$dl_todo <- downloadHandler(
+  filename=function() paste0("proyectos_completo_",Sys.Date(),".xlsx"),
+  content =function(f) exportar_excel(df, f))
+
+output$tabla_exp <- renderReactable({
+  d <- datos_exp()
+  tbl <- data.frame(
+    Código   = vapply(d$codigo_del_proyecto,safe,character(1)),
+    Año      = d$ano,
+    Nombre   = vapply(d$nombre_del_proyecto,safe,character(1)),
+    Director = d$director_limpio,
+    Facultad = d$facultad_corta,
+    Fondo    = vapply(d$fondo,safe,character(1)),
+    Estado   = d$estado_limpio,
+    Monto    = d$monto_total_del_proyecto,
+    stringsAsFactors=FALSE, row.names=NULL)
+  reactable(tbl,
+    searchable=TRUE,sortable=TRUE,resizable=TRUE,striped=TRUE,highlight=TRUE,compact=TRUE,
+    defaultPageSize=15,showPageSizeOptions=TRUE,pageSizeOptions=c(10,15,25,50),
+    language=reactableLang(searchPlaceholder="Buscar...",noData="Sin resultados",
+      pageInfo="{rowStart}–{rowEnd} de {rows} proyectos",pagePrevious="←",pageNext="→"),
+    defaultColDef=colDef(
+      headerStyle=list(background="#EFF6FF",color=uct_azul,fontWeight="700",fontSize="0.77rem"),
+      style=list(fontSize="0.8rem"),na="—"),
+    columns=list(
+      Código  =colDef(minWidth=130,sticky="left",style=list(fontWeight="700",color=uct_azul)),
+      Año     =colDef(width=58),
+      Nombre  =colDef(minWidth=270,cell=function(v) div(title=v,
+                  style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:270px;",v)),
+      Director=colDef(minWidth=160),
+      Facultad=colDef(minWidth=150),
+      Fondo   =colDef(width=110),
+      Estado  =colDef(width=105,cell=function(v){
+                  v <- if(is.null(v)||is.na(v)||v=="") "Sin estado" else v
+                  tags$span(style=paste0("background:",badge_color(v),
+                    ";color:white;padding:2px 9px;border-radius:20px;",
+                    "font-size:.7rem;font-weight:700;"),v)}),
+      Monto   =colDef(width=135,align="right",
+                      format=colFormat(currency="CLP",separators=TRUE,locales="es-CL"),na="—")))
+})
+
+# ── FICHA ──────────────────────────────────────────────────
+observe({
+  req(input$inv_nombre, input$inv_nombre!="")
+  d <- df[df$director_limpio==input$inv_nombre,]
+  updateSelectInput(session,"inv_tipo",
+    choices=c("Todas"="ALL",sort(unique(na.omit(d$categoria_de_proyecto)))),selected="ALL")
+  updateSelectInput(session,"inv_estado",
+    choices=c("Todos"="ALL",sort(unique(d$estado_limpio))),selected="ALL")
+})
+
+output$resumen_inv <- renderUI({
+  req(input$inv_nombre, input$inv_nombre!="")
+  df_all <- df[df$director_limpio==input$inv_nombre,]
+  df_f   <- proy_inv()
+  inv    <- df_all[1,]
+  monto  <- sum(df_f$monto,na.rm=TRUE)
+  correo <- safe(inv$correo)
+  n_f <- nrow(df_f); n_t <- nrow(df_all)
+  div(style=paste0("background:#EFF6FF;border-radius:10px;padding:14px;",
+                   "border-left:4px solid ",uct_amaril,";"),
+    div(style="font-size:.68rem;color:#64748B;font-weight:700;letter-spacing:.5px;","INVESTIGADOR/A"),
+    div(style=paste0("font-size:.88rem;font-weight:700;color:",uct_azul,";margin-top:3px;line-height:1.3;"),
+        inv$director_limpio),
+    if(correo!="—")
+      div(style=paste0("font-size:.7rem;color:",uct_azul,";margin-top:2px;"),tolower(correo)),
+    tags$hr(style="margin:10px 0;border-color:#BFDBFE;"),
+    div(style="display:grid;grid-template-columns:1fr 1fr;gap:8px;",
+      div(
+        div(style="font-size:.65rem;color:#64748B;font-weight:700;","PROYECTOS"),
+        div(style=paste0("font-size:1.6rem;font-weight:800;color:",uct_azul,";line-height:1;"),n_f),
+        if(n_f<n_t) div(style="font-size:.66rem;color:#94A3B8;margin-top:2px;",
+                        paste0("de ",n_t," en total"))
+      ),
+      div(
+        div(style="font-size:.65rem;color:#64748B;font-weight:700;","MONTO FILTRADO"),
+        div(style="font-size:.82rem;font-weight:700;color:#15803D;line-height:1.3;",fmt_clp(monto))
+      )
+    )
+  )
+})
+
+# Descarga ficha como HTML imprimible (Ctrl+P → PDF)
+output$dl_pdf_ficha <- downloadHandler(
+  filename = function() {
+    nombre <- if(!is.null(input$inv_nombre) && input$inv_nombre!="")
+      gsub("[^A-Za-z0-9]","_", input$inv_nombre) else "investigador"
+    paste0("ficha_", nombre, "_", Sys.Date(), ".html")
+  },
+  content = function(f) {
+    req(input$inv_nombre, input$inv_nombre!="")
+    df_f   <- proy_inv()
+    df_all <- df[df$director_limpio==input$inv_nombre,]
+    inv    <- df_all[1,]
+    monto_total <- sum(df_f$monto, na.rm=TRUE)
+    correo_txt  <- safe(inv$correo)
+
+    # Filas de proyectos
+    filas <- paste(sapply(seq_len(nrow(df_f)), function(i) {
+      p <- df_f[i,]
+      bg <- if(i%%2==0) "#F0F7FF" else "white"
+      paste0('<tr style="background:',bg,';">',
+        '<td>',safe(p$codigo_del_proyecto),'</td>',
+        '<td>',safe(p$ano),'</td>',
+        '<td style="max-width:300px;">',safe_title(p$nombre_del_proyecto),'</td>',
+        '<td>',safe(p$fondo),'</td>',
+        '<td>',safe_title(p$categoria_de_proyecto),'</td>',
+        '<td>',p$estado_limpio,'</td>',
+        '<td>',if(!is.na(p$inicio)) format(p$inicio,"%m/%Y") else "—",'</td>',
+        '<td>',if(!is.na(p$termino)) format(p$termino,"%m/%Y") else "—",'</td>',
+        '<td style="text-align:right;">',fmt_clp(p$monto),'</td>',
+        '</tr>')
+    }), collapse="\n")
+
+    html <- paste0('<!DOCTYPE html><html lang="es"><head>
+<meta charset="UTF-8">
+<title>Ficha: ',inv$director_limpio,'</title>
+<style>
+  @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap");
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:"Inter",sans-serif; font-size:11px; color:#1E293B;
+         background:white; padding:24px 32px; }
+  @media print {
+    body { padding:12px; }
+    .no-print { display:none; }
+    @page { margin:1.5cm; size:A4 landscape; }
+  }
+  .header { background:#005596; color:white; padding:16px 20px;
+            border-radius:10px; margin-bottom:16px;
+            border-bottom:4px solid #F5A800; }
+  .header h1 { font-size:16px; font-weight:800; margin-bottom:4px; }
+  .header p  { font-size:11px; opacity:.85; }
+  .kpis { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:16px; }
+  .kpi  { background:#EFF6FF; border-radius:8px; padding:10px 14px;
+           border-left:3px solid #005596; }
+  .kpi-lbl { font-size:9px; font-weight:700; color:#64748B;
+              letter-spacing:.6px; text-transform:uppercase; margin-bottom:3px; }
+  .kpi-val { font-size:18px; font-weight:800; color:#005596; }
+  table { width:100%; border-collapse:collapse; font-size:10px; }
+  thead tr { background:#005596; color:white; }
+  thead th { padding:7px 8px; text-align:left; font-weight:700;
+             font-size:9px; letter-spacing:.3px; text-transform:uppercase; }
+  tbody td { padding:6px 8px; border-bottom:1px solid #F1F5F9; vertical-align:top; }
+  .footer { margin-top:16px; font-size:9px; color:#94A3B8; text-align:right; }
+  .btn-print { display:inline-block; background:#005596; color:white;
+               padding:8px 16px; border-radius:6px; border:none;
+               font-size:12px; font-weight:600; cursor:pointer;
+               margin-bottom:16px; font-family:Inter,sans-serif; }
+  .btn-print:hover { background:#003F6E; }
+</style>
+</head><body>
+<div class="no-print" style="margin-bottom:12px;">
+  <button class="btn-print" onclick="window.print()">🖨 Imprimir / Guardar como PDF</button>
+  <span style="font-size:10px;color:#64748B;margin-left:12px;">
+    En el diálogo de impresión selecciona "Guardar como PDF"</span>
+</div>
+
+<div class="header">
+  <h1>',inv$director_limpio,'</h1>
+  <p>',if(correo_txt!="—") tolower(correo_txt) else "Sin correo registrado",'
+     &nbsp;·&nbsp; Ficha generada: ',format(Sys.Date(),"%d/%m/%Y"),'</p>
+</div>
+
+<div class="kpis">
+  <div class="kpi">
+    <div class="kpi-lbl">Total proyectos (filtro)</div>
+    <div class="kpi-val">',nrow(df_f),'</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-lbl">Total proyectos (carrera)</div>
+    <div class="kpi-val">',nrow(df_all),'</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-lbl">Monto total adjudicado</div>
+    <div class="kpi-val" style="font-size:14px;">',fmt_clp(monto_total),'</div>
+  </div>
+</div>
+
+<table>
+  <thead><tr>
+    <th>Código</th><th>Año</th><th>Nombre del Proyecto</th>
+    <th>Fondo</th><th>Categoría</th><th>Estado</th>
+    <th>Inicio</th><th>Término</th><th style="text-align:right;">Monto</th>
+  </tr></thead>
+  <tbody>',filas,'</tbody>
+</table>
+
+<div class="footer">
+  Universidad Católica de Temuco · Dirección de I+D · Sistema de Gestión de Proyectos
+</div>
+</body></html>')
+
+    writeLines(html, f, useBytes=FALSE)
+  }
+)
+
+output$fichas_proy <- renderUI({
+  req(input$inv_nombre, input$inv_nombre!="")
+  df_f <- proy_inv()
+  if(nrow(df_f)==0) return(
+    tags$p(class="text-muted text-center mt-4","Sin proyectos con los filtros aplicados."))
+  tarjetas <- lapply(seq_len(nrow(df_f)), function(i) {
+    p   <- df_f[i,]
+    est <- safe(p$estado_limpio,"Sin estado")
+    col <- badge_color(est)
+    borde <- if(toupper(est)%in%c("ACTIVO","VIGENTE","ADJUDICADO")) "#15803D"
+             else if(toupper(est)=="CERRADO") "#94A3B8" else "#B45309"
+    div(style=paste0("background:white;border-radius:10px;margin-bottom:.5rem;",
+                     "box-shadow:0 1px 5px rgba(0,0,0,.07);border-left:4px solid ",borde,";"),
+      div(style="display:flex;justify-content:space-between;align-items:center;
+                 padding:.55rem 1rem .4rem;border-bottom:1px solid #F1F5F9;",
+        div(tags$span(style=paste0("font-size:.78rem;font-weight:700;color:",uct_azul,";"),
+                      safe(p$codigo_del_proyecto)),
+            tags$span(style="font-size:.71rem;color:#94A3B8;margin-left:8px;",
+                      paste0("· ",safe(p$ano)))),
+        tags$span(style=paste0("background:",col,";color:white;padding:2px 10px;",
+                               "border-radius:20px;font-size:.7rem;font-weight:700;"),est)),
+      div(style="padding:.4rem 1rem .35rem;",
+        tags$p(style="font-weight:700;font-size:.88rem;color:#0F172A;margin:0;line-height:1.35;",
+               safe_title(p$nombre_del_proyecto))),
+      div(style="display:grid;grid-template-columns:repeat(5,1fr);gap:0;
+                 background:#FAFBFC;border-top:1px solid #F1F5F9;",
+        div(style="padding:.4rem 1rem;border-right:1px solid #F1F5F9;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Fondo"),
+            div(style="font-size:.8rem;font-weight:600;color:#334155;",safe(p$fondo))),
+        div(style="padding:.4rem 1rem;border-right:1px solid #F1F5F9;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Categoría"),
+            div(style="font-size:.8rem;font-weight:600;color:#334155;",safe_title(p$categoria_de_proyecto))),
+        div(style="padding:.4rem 1rem;border-right:1px solid #F1F5F9;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Inicio"),
+            div(style="font-size:.8rem;font-weight:600;color:#334155;",if(!is.na(p$inicio)) format(p$inicio,"%m/%Y") else "—")),
+        div(style="padding:.4rem 1rem;border-right:1px solid #F1F5F9;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Término"),
+            div(style="font-size:.8rem;font-weight:600;color:#334155;",if(!is.na(p$termino)) format(p$termino,"%m/%Y") else "—")),
+        div(style="padding:.4rem 1rem;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Duración"),
+            div(style="font-size:.8rem;font-weight:600;color:#334155;",if(!is.na(p$duracion_meses)) paste0(p$duracion_meses," m.") else "—"))),
+      div(style="display:flex;gap:0;border-top:1px solid #E2E8F0;",
+        div(style="padding:.4rem 1rem;background:#F0FDF4;border-right:1px solid #F1F5F9;",
+            div(style="font-size:.61rem;color:#15803D;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Monto Total"),
+            div(style="font-size:.95rem;font-weight:800;color:#15803D;",fmt_clp(p$monto))),
+        div(style="padding:.4rem 1rem;border-right:1px solid #F1F5F9;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Financ. Externo"),
+            div(style="font-size:.8rem;font-weight:600;color:#475569;",fmt_clp(p$fin_e))),
+        div(style="padding:.4rem 1rem;border-right:1px solid #F1F5F9;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Aporte UCT"),
+            div(style="font-size:.8rem;font-weight:600;color:#475569;",fmt_clp(p$ap_uct))),
+        div(style="padding:.4rem 1rem;flex:1;",
+            div(style="font-size:.61rem;color:#94A3B8;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:2px;","Facultad"),
+            div(style="font-size:.8rem;color:#64748B;",safe(p$facultad_corta)))),
+      if(safe(p$obj_genreal)!="—")
+        div(style="padding:.4rem 1rem .45rem;border-top:1px solid #F1F5F9;",
+          div(style="font-size:.76rem;color:#1E40AF;line-height:1.5;background:#EFF6FF;
+                     border-radius:6px;padding:6px 9px;border-left:3px solid #BFDBFE;",
+              safe(p$obj_genreal)))
+    )
+  })
+  do.call(tagList, tarjetas)
+})
+```
